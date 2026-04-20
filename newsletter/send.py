@@ -58,7 +58,7 @@ def send_as_broadcast(
     with httpx.Client(timeout=30) as client:
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         create_payload = {
-            "audience_id": audience_id,
+            "segment_id": audience_id,
             "from": from_addr,
             "subject": subject,
             "html": html,

@@ -27,7 +27,7 @@ Get the newsletter delivered to your inbox. No tracking. Unsubscribe with a sing
 - You get a one-time confirmation email. Click the link inside to finish.
 - If you didn't click the subscribe button yourself, click the "never email me again" link in that confirmation email. We will permanently block your address.
 - After confirmation, you'll get the newsletter as scheduled.
-- Every newsletter has an "Unsubscribe" link that removes you immediately. No second click.
+- Every newsletter has an "Unsubscribe" link. Click it to land on a simple page with one "Unsubscribe" button. One more click on that button and you're removed. No forms, no accounts, no extra information.
 
 {% else %}
 The subscribe form is not configured yet. Set `subscribe_proxy_url` in `_config.yml`.
