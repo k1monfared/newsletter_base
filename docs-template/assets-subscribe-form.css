@@ -1,0 +1,40 @@
+/* Minimal subscribe form styles. Paste into your site's main CSS file,
+   or import. Uses CSS custom properties --link, --bg, --text, --border-light
+   if you have them (common site-kit convention); falls back otherwise. */
+
+.subscribe-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 420px;
+  margin: 24px 0;
+}
+.subscribe-form label {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.subscribe-form input[type="email"] {
+  padding: 10px 12px;
+  font-size: 1rem;
+  border: 1px solid var(--border-light, #ccc);
+  border-radius: 6px;
+  background-color: var(--bg, #fff);
+  color: var(--text, #111);
+}
+.subscribe-form button {
+  padding: 10px 16px;
+  font-size: 1rem;
+  font-weight: 600;
+  border: 0;
+  border-radius: 6px;
+  background-color: var(--link, #0b5394);
+  color: #fff;
+  cursor: pointer;
+}
+.subscribe-form button:hover {
+  filter: brightness(1.1);
+}
+.subscribe-error {
+  color: #c0392b;
+  font-size: 0.9rem;
+}

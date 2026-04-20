@@ -1,0 +1,8 @@
+# Optional i18n strings for bilingual sites. Copy to your site's
+# _data/i18n.yml (merging with any existing keys you already have).
+# Unused if your site is monolingual.
+
+en:
+  nav_subscribe: "Subscribe"
+fa:
+  nav_subscribe: "اشتراک"

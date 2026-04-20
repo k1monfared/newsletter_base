@@ -1,0 +1,39 @@
+## Template for your wrangler.toml. Copy to wrangler.toml and fill in.
+##
+## Run: cp wrangler.example.toml wrangler.toml
+## Then edit the values below. wrangler.toml is gitignored because it
+## holds project-specific ids.
+##
+## One-time setup (once wrangler.toml is filled in):
+##
+##   npx wrangler kv namespace create SUBSCRIBE_KV
+##   npx wrangler d1 create subscribe-audit
+##   # Paste the printed ids into [[kv_namespaces]] and [[d1_databases]] below.
+##   npx wrangler d1 execute subscribe-audit --remote --file=./schema.sql
+##   npx wrangler secret put RESEND_API_KEY
+##   npx wrangler secret put AUDIENCE_ID
+##   # Optional, per-language audience:
+##   # npx wrangler secret put AUDIENCE_ID_FA
+##   npx wrangler deploy
+
+name = "subscribe-proxy"
+main = "src/worker.ts"
+compatibility_date = "2025-01-01"
+
+[vars]
+SITE_NAME = "My Newsletter"
+FROM_ADDR = "My Newsletter <news@example.com>"
+ALLOWED_ORIGINS = "https://YOUR-USERNAME.github.io"
+SUCCESS_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/subscribed/"
+CONFIRMATION_SENT_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/confirmation-sent/"
+BLOCKED_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/blocked/"
+ERROR_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/subscribe/?err=1"
+
+[[kv_namespaces]]
+binding = "SUBSCRIBE_KV"
+id = "PASTE_KV_NAMESPACE_ID_HERE"
+
+[[d1_databases]]
+binding = "AUDIT_DB"
+database_name = "subscribe-audit"
+database_id = "PASTE_D1_DATABASE_ID_HERE"

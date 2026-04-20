@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# newsletter: thin launcher so you can run `./scripts/newsletter <cmd>` from
+# the repo root without typing `python -m newsletter`. Put the repo root on
+# your PATH (or symlink this file into ~/.local/bin) and you can just say
+#   newsletter send my-post.md --to main
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$HERE"
+
+# Load .env if present so RESEND_API_KEY etc. are in scope.
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . .env
+  set +a
+fi
+
+exec python3 -m newsletter "$@"

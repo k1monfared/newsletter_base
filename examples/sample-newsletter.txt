@@ -1,0 +1,22 @@
+Your first plain-text newsletter
+
+Hi everyone,
+
+This is a sample newsletter as a plain text file. No formatting, just words.
+
+Paragraphs are separated by a blank line. Line breaks inside a paragraph
+are preserved. URLs like https://example.com will get linkified automatically
+when the CLI renders this to HTML.
+
+When to use plain text:
+
+- You want to write fast and don't care about styling.
+- You're sending to an audience that prefers minimal emails.
+- You don't have time to pick between .md and .html.
+
+The first non-blank line becomes the subject line, unless you override
+with --subject.
+
+Thanks for reading.
+
+— The Admin

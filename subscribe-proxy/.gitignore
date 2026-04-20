@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.dev.vars
+*.log
+# wrangler.toml holds project-specific ids; users copy wrangler.example.toml
+# to wrangler.toml and fill in. Keep it out of the public repo.
+wrangler.toml

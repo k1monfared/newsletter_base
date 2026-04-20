@@ -1,0 +1,36 @@
+# newsletter.toml — project config for the newsletter CLI.
+#
+# Copy this to `newsletter.toml` and fill in your values.
+# newsletter.toml is gitignored. API keys are NEVER in this file;
+# they come from environment variables (see .env.example).
+
+[resend]
+# From address on your verified Resend sending domain.
+from_addr = "My Newsletter <news@example.com>"
+# Optional Reply-To header. Leave commented to omit.
+# reply_to = "you@example.com"
+
+[site]
+# Shown in the email header and confirmation emails.
+name = "My Newsletter"
+# Optional: root URL of your site. Used for "View online" link in emails.
+base_url = "https://yourusername.github.io/yoursite"
+
+[audiences]
+# Nickname -> Resend audience UUID. Use nicknames with the CLI:
+#   newsletter send post.md --to main
+# List all with: newsletter audiences list
+main = "PASTE_MAIN_AUDIENCE_UUID"
+# Add more rows for other languages / segments:
+# fa = "PASTE_FARSI_AUDIENCE_UUID"
+
+[worker]
+# URL of the deployed subscribe-proxy Worker. Purely informational here
+# (the CLI does not call it), but nice to have as a reference.
+url = "https://subscribe-proxy.YOUR-SUBDOMAIN.workers.dev"
+
+[d1]
+# D1 database name used by the Worker's audit log. Default is the name
+# created by scripts/setup-cloudflare.sh. Change it only if you named
+# your database something else.
+database_name = "subscribe-audit"
