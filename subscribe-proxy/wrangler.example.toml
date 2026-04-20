@@ -29,6 +29,15 @@ CONFIRMATION_SENT_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/confirmation-
 BLOCKED_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/blocked/"
 ERROR_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/subscribe/?err=1"
 
+## Per-language redirects (optional). When the subscribe form submits
+## with e.g. list=fa, or a KV token was stored with list="fa", the Worker
+## picks the matching *_URL_FA var first and falls back to the default.
+## Add one group per extra language you support.
+# SUCCESS_URL_FA = "https://YOUR-USERNAME.github.io/YOUR-REPO/fa/subscribed/"
+# CONFIRMATION_SENT_URL_FA = "https://YOUR-USERNAME.github.io/YOUR-REPO/fa/confirmation-sent/"
+# BLOCKED_URL_FA = "https://YOUR-USERNAME.github.io/YOUR-REPO/fa/blocked/"
+# ERROR_URL_FA = "https://YOUR-USERNAME.github.io/YOUR-REPO/fa/subscribe/?err=1"
+
 [[kv_namespaces]]
 binding = "SUBSCRIBE_KV"
 id = "PASTE_KV_NAMESPACE_ID_HERE"

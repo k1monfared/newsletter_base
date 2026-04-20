@@ -321,21 +321,100 @@ Your subscribe form then includes `<input type="hidden" name="list" value="es">`
 
 Add corresponding `confirmation-sent`, `subscribed`, `blocked`, and `subscribe` pages for that language to your Jekyll site if you want.
 
-## Using `newsletter_base` as a dependency
+## Using `newsletter_base` in an existing project
 
-The Python package is installable:
+If you already have a project that produces content (a blog, a static site, a daily-brief pipeline, whatever) and you want to bolt a subscribe-and-send flow onto it rather than forking this repo, use it as a **library + copied assets**. The three components each have a different integration pattern:
 
-```bash
-pip install -e path/to/newsletter_base
+| Component | How to integrate |
+|---|---|
+| Python package (`newsletter`, `resend_broadcast`) | **Pip-install from GitHub.** Standard dependency. |
+| Cloudflare Worker (`subscribe-proxy/`) | **Vendor a copy.** Wrangler deploys from a local directory. The Worker source is stable; you rarely need to modify it. |
+| Jekyll pages (`docs-template/`) | **Copy and customize.** The pages in your site will diverge in wording, nav integration, and language coverage; treat these as starting points. |
+
+### 1. Python package
+
+Add one line to your project's `requirements.txt`:
+
+```
+newsletter-base @ git+https://github.com/k1monfared/newsletter_base.git@main
 ```
 
-Then import:
+Or pin to a commit / tag for stability:
+
+```
+newsletter-base @ git+https://github.com/k1monfared/newsletter_base.git@56e3b21
+```
+
+Now `pip install -r requirements.txt` gives you both importable packages:
 
 ```python
 from newsletter import render, send, audiences, logs, config
+from resend_broadcast import send_broadcast, BroadcastError
 ```
 
-The Worker and Jekyll templates are meant to be copied, not installed.
+**If your project already had its own copy of `resend_broadcast/`** (because you copied this repo's code earlier), delete that directory. The installed package provides the exact same import path.
+
+**If your project has a custom sender / mailer module**, use `newsletter.render` helpers for the generic parts and keep the project-specific parts in place. Concretely:
+
+- Replace any inline Markdown-to-email-HTML logic with `from newsletter.render import _md_to_html, _flatten_details, _text_fallback_from_markdown`.
+- Keep your custom email shell function (headers, branding, per-language labels) — `newsletter.render.wrap_email()` is intentionally minimal and most projects want something richer.
+- Call `from resend_broadcast import send_broadcast` for broadcasts or `from newsletter.send import send_to_csv` for ad-hoc CSV sends.
+
+### 2. Cloudflare Worker
+
+Copy `subscribe-proxy/` into your project:
+
+```bash
+cp -r path/to/newsletter_base/subscribe-proxy YOUR-PROJECT/subscribe-proxy
+cd YOUR-PROJECT/subscribe-proxy
+cp wrangler.example.toml wrangler.toml
+```
+
+Edit `wrangler.toml` with your site's URLs and `SITE_NAME` / `FROM_ADDR`. Then run the same one-time setup as a fresh install:
+
+```bash
+npm install
+npx wrangler login
+npx wrangler kv namespace create SUBSCRIBE_KV         # paste id into wrangler.toml
+npx wrangler d1 create subscribe-audit                # paste id into wrangler.toml
+npx wrangler d1 execute subscribe-audit --remote --file=./schema.sql
+npx wrangler secret put RESEND_API_KEY
+npx wrangler secret put AUDIENCE_ID
+npx wrangler deploy
+```
+
+**Sync when upstream updates.** Vendoring means your local `worker.ts` falls behind when newsletter_base ships fixes. To pull in the latest:
+
+```bash
+# From your project root, with newsletter_base cloned adjacent:
+cp ../newsletter_base/subscribe-proxy/src/worker.ts subscribe-proxy/src/worker.ts
+cp ../newsletter_base/subscribe-proxy/schema.sql subscribe-proxy/schema.sql
+cd subscribe-proxy && npx wrangler deploy
+```
+
+Review the diff before committing in case you had local modifications worth keeping. Add a note at the top of your project's `subscribe-proxy/README.md` that the Worker is vendored and how to sync.
+
+If you prefer a stricter sync strategy, add `newsletter_base` as a git submodule under your project and symlink or reference its files directly. This adds complexity; most projects are fine with a straight copy.
+
+### 3. Jekyll pages
+
+Copy the four (or eight, for bilingual) pages from `docs-template/` into your Jekyll site's `docs/` (or equivalent) directory:
+
+```bash
+cp path/to/newsletter_base/docs-template/{subscribe,subscribed,confirmation-sent,blocked}.md YOUR-SITE/docs/
+cp -r path/to/newsletter_base/docs-template/fa YOUR-SITE/docs/fa/   # if bilingual
+```
+
+Replace placeholders (`{{SITE_NAME}}`, `{{FROM_ADDR_LOCAL}}`) with your values. Add `subscribe_proxy_url: "https://subscribe-proxy.<you>.workers.dev"` to your Jekyll `_config.yml`. Add a nav link pointing at `/subscribe/`.
+
+### Worked example: the news_reader project
+
+The `news_reader` repo (https://github.com/k1monfared/news_reader) was the first project built with this library and shows the integration in a real pipeline. Look at:
+
+- `news_reader/requirements.txt` — how the pip dep is declared
+- `news_reader/stages/mailer.py` — how `newsletter.render` helpers plug into a project-specific email stage, with frontmatter parsing, bilingual handling, and Shamsi dates kept in the project and generic helpers imported
+- `news_reader/subscribe-proxy/` — a vendored Worker copy with a README note pointing back here
+- `news_reader/docs/subscribe.md` and siblings — Jekyll pages customized from the templates
 
 ## Extending the pipeline
 

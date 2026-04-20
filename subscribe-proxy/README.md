@@ -78,3 +78,9 @@ Or use the CLI from the repo root: `newsletter logs tail`.
 ## Adding a language
 
 Email templates are in `src/worker.ts` as `TEMPLATES`. Add another key (e.g. `"es"`) with `subject` / `html` / `text` placeholders for `{site_name}`, `{email}`, `{confirm_url}`, `{block_url}`. Then the subscribe form can include `<input type="hidden" name="list" value="es">` to pick that template and (if present) the `AUDIENCE_ID_ES` secret.
+
+### Per-language landing pages
+
+The Worker resolves each redirect URL (`CONFIRMATION_SENT_URL`, `SUCCESS_URL`, `BLOCKED_URL`, `ERROR_URL`) in two tries: it looks for `${BASE}_${LIST.toUpperCase()}` first, then falls back to the plain name. So adding `CONFIRMATION_SENT_URL_FA = "..."` in `wrangler.toml` is enough to send Farsi subscribers to a Farsi "check your email" page after they submit the form, and likewise for the confirm / block / error redirects. Nothing to configure in code.
+
+The `list` value comes from the subscribe form field on `POST /`, and from the KV token record on `GET /confirm` and `GET /block`, so the language stays consistent across the whole flow for one subscriber.
