@@ -1,8 +1,34 @@
 ## Template for your wrangler.toml. Copy to wrangler.toml and fill in.
 ##
 ## Run: cp wrangler.example.toml wrangler.toml
-## Then edit the values below. wrangler.toml is gitignored because it
-## holds project-specific ids.
+## Then edit the values below. wrangler.toml is gitignored because it holds
+## project-specific ids.
+##
+## ---------------------------------------------------------------------------
+## Pick ONE of the two deployment modes (or set up both for migration):
+##
+## MODE A — "Resend audiences" (simplest, default):
+##   - Confirmed subscribers land in a Resend audience you manage.
+##   - Resend stores and exports the list; you don't.
+##   - Capped at whatever audience count your Resend plan allows
+##     (free plan: 3 audiences/segments total across all projects).
+##   - Secrets to set:   RESEND_API_KEY, AUDIENCE_ID (+ optional AUDIENCE_ID_<LIST>)
+##
+## MODE B — "Self-hosted D1" (full ownership, no audience cap):
+##   - Confirmed subscribers land in the `subscribers` table of this worker's
+##     D1 database. Readable only via `wrangler d1 execute`.
+##   - Unused Resend audiences; unsubscribes handled by the worker with RFC
+##     8058 headers; broadcasts sent via transactional /emails/batch.
+##   - Per-day dedup: no subscriber gets the same list's email twice in a
+##     UTC day, even if your pipeline retries.
+##   - Set:   SUBSCRIBERS_TABLE = "true" (below in [vars])
+##            UNSUBSCRIBED_URL  = "..."  (below in [vars])
+##   - Secrets: RESEND_API_KEY, BROADCAST_AUTH_KEY
+##   - Do NOT set AUDIENCE_ID.
+##
+## Both modes can coexist (AUDIENCE_ID + SUBSCRIBERS_TABLE=true) — the worker
+## dual-writes on confirm. Handy during a migration from mode A to mode B.
+## ---------------------------------------------------------------------------
 ##
 ## One-time setup (once wrangler.toml is filled in):
 ##
@@ -11,9 +37,14 @@
 ##   # Paste the printed ids into [[kv_namespaces]] and [[d1_databases]] below.
 ##   npx wrangler d1 execute subscribe-audit --remote --file=./schema.sql
 ##   npx wrangler secret put RESEND_API_KEY
+##
+##   # Mode A only:
 ##   npx wrangler secret put AUDIENCE_ID
-##   # Optional, per-language audience:
-##   # npx wrangler secret put AUDIENCE_ID_FA
+##   # npx wrangler secret put AUDIENCE_ID_FA   # optional per-language
+##
+##   # Mode B only:
+##   # npx wrangler secret put BROADCAST_AUTH_KEY   # paste output of: openssl rand -hex 32
+##
 ##   npx wrangler deploy
 
 name = "subscribe-proxy"
@@ -29,10 +60,15 @@ CONFIRMATION_SENT_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/confirmation-
 BLOCKED_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/blocked/"
 ERROR_URL = "https://YOUR-USERNAME.github.io/YOUR-REPO/subscribe/?err=1"
 
-## Per-language redirects (optional). When the subscribe form submits
-## with e.g. list=fa, or a KV token was stored with list="fa", the Worker
-## picks the matching *_URL_FA var first and falls back to the default.
-## Add one group per extra language you support.
+## MODE B only — uncomment to enable the self-hosted D1 subscriber list.
+## Leave commented for classic Resend-audiences mode.
+# SUBSCRIBERS_TABLE = "true"
+# UNSUBSCRIBED_URL  = "https://YOUR-USERNAME.github.io/YOUR-REPO/unsubscribed/"
+
+## Per-language redirects (optional). When the subscribe form submits with
+## e.g. list=fa, or a KV token was stored with list="fa", the Worker picks
+## the matching *_URL_FA var first and falls back to the default. Add one
+## group per extra language / list you support.
 # SUCCESS_URL_FA = "https://YOUR-USERNAME.github.io/YOUR-REPO/fa/subscribed/"
 # CONFIRMATION_SENT_URL_FA = "https://YOUR-USERNAME.github.io/YOUR-REPO/fa/confirmation-sent/"
 # BLOCKED_URL_FA = "https://YOUR-USERNAME.github.io/YOUR-REPO/fa/blocked/"

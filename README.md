@@ -5,15 +5,33 @@ A minimal newsletter toolkit that runs on the free tiers of Cloudflare and [Rese
 - A **subscribe form** that lives on your static site (GitHub Pages, Netlify, wherever), with double opt-in and per-address permanent block list.
 - An **audit log** of every subscribe / confirm / block attempt, including IP and country, stored privately in your Cloudflare account.
 - A **CLI** for sending newsletters from `.md`, `.html`, or `.txt` files to your list, or to any CSV of email addresses.
-- Ready-to-copy **Jekyll templates** for the subscribe, thank-you, and "you're blocked" pages, in English and Farsi out of the box.
+- Ready-to-copy **Jekyll templates** for the subscribe, thank-you, "you're blocked", and "you're unsubscribed" pages, in English and Farsi out of the box.
 
-The subscriber list is stored at Resend. You do not host or back up the list yourself, you do not store API keys in your repo, and you do not run a server.
+## Pick your mode
+
+The toolkit ships two ways to store and email subscribers. Pick one per project. Both use the same worker, schema, templates, and CLI scaffolding — you flip a flag in `wrangler.toml` to choose.
+
+| Concern                               | Mode A — Resend audiences (default)                  | Mode B — Self-hosted D1                              |
+|---------------------------------------|------------------------------------------------------|------------------------------------------------------|
+| Subscriber list location              | Resend, accessed via their dashboard                 | Your Cloudflare D1, accessed via `wrangler d1 execute`|
+| Audience cap                          | Whatever your Resend plan allows (free: 3 total)     | None                                                 |
+| Send via                              | Resend broadcast API (CLI included)                  | Resend transactional `/emails/batch` from worker     |
+| Unsubscribe                           | Resend injects native one-click link                 | Worker issues RFC 8058 headers + `/unsubscribe` route|
+| Per-day dedup                         | Not enforced at the tool level                       | Enforced by worker (`sends` table)                   |
+| Export the list                       | Resend dashboard CSV export                          | `scripts/dump_subscribers.py` (one command → CSV)    |
+| Privacy posture                       | List lives at Resend                                 | List never leaves your Cloudflare account            |
+| Best for                              | Classic newsletters, quick start                     | Event-driven alerts, multi-project builds, privacy   |
+
+If you're setting up your first project, start with **Mode A**. If you've already hit your Resend audience cap or want a fully self-hosted model, pick **Mode B**. You can also dual-write during a migration.
+
+Either way: you do not store API keys in your repo and you do not run a server.
 
 ---
 
 ## Table of contents
 
 - [For end users (you want to run a newsletter)](#for-end-users)
+- [Mode B quick reference](#mode-b-quick-reference)
 - [For developers (you want to extend or embed this)](#for-developers)
 
 ---
@@ -229,6 +247,88 @@ If you want to see who unsubscribed, check Resend's dashboard → Audiences → 
 
 - Delete the KV namespace and D1 database in the Cloudflare dashboard.
 - Re-run `./scripts/setup-cloudflare.sh`.
+
+---
+
+# Mode B quick reference
+
+Everything above is Mode A (Resend audiences). This section is the extra surface for Mode B (self-hosted D1).
+
+## Why pick Mode B
+
+- You already have `N` Resend audiences and adding this project pushes you past your plan's cap.
+- You want the subscriber list to live in *your* infrastructure, not a third party's.
+- Your newsletter is **event-driven** — you send when something changes, not on a schedule — and you want a guarantee that a retry or a race condition can't double-email one person.
+- You want a CSV of every subscriber with one command.
+
+## Enabling Mode B
+
+In `subscribe-proxy/wrangler.toml`:
+
+```toml
+[vars]
+SUBSCRIBERS_TABLE = "true"
+UNSUBSCRIBED_URL  = "https://YOUR-USERNAME.github.io/YOUR-REPO/unsubscribed/"
+# leave AUDIENCE_ID unset
+```
+
+Set the broadcast auth key on the worker and on whatever pipeline will call `/broadcast`:
+
+```bash
+openssl rand -hex 32                        # the value you'll store in both places
+npx wrangler secret put BROADCAST_AUTH_KEY  # on the worker
+# Same value as a GitHub Actions secret (or wherever your pipeline runs)
+```
+
+Re-apply the schema (adds the `subscribers` + `sends` tables; idempotent if you've already applied it):
+
+```bash
+npx wrangler d1 execute subscribe-audit --remote --file=./subscribe-proxy/schema.sql
+npx wrangler deploy
+```
+
+Copy `docs-template/unsubscribed.md` into your site's `docs/` alongside the other subscribe pages.
+
+## Sending a broadcast
+
+Mode B bypasses Resend audiences. Send by POSTing to the worker's `/broadcast` endpoint from any pipeline (GitHub Actions, a Python script, cron). The worker fans out via Resend transactional `/emails/batch` with a per-recipient unsubscribe URL, and returns aggregate counts.
+
+```bash
+curl -X POST "https://subscribe-proxy.YOUR-SUBDOMAIN.workers.dev/broadcast" \
+  -H "Authorization: Bearer $BROADCAST_AUTH_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "list":    "main",
+    "subject": "Weekly update",
+    "html":    "<p>Hi, here is the update.<br><a href=\"{{UNSUB_URL}}\">Unsubscribe</a></p>",
+    "text":    "Hi, here is the update.\nUnsubscribe: {{UNSUB_URL}}"
+  }'
+# -> {"sent":42,"skipped_dedup":0,"failed":0}
+```
+
+Running the same curl again the same UTC day returns `{"sent":0,"skipped_dedup":42,"failed":0}` — per-day dedup.
+
+`{{UNSUB_URL}}` in the `html` and `text` fields is replaced by the worker with `https://.../unsubscribe?token=<per-recipient>`. The envelope also carries `List-Unsubscribe` + `List-Unsubscribe-Post` headers so Gmail and Apple Mail show their native Unsubscribe button in the inbox.
+
+## Exporting subscribers to CSV
+
+```bash
+python scripts/dump_subscribers.py
+# → ~/Downloads/subscribers_all_<utc-timestamp>.csv
+```
+
+The script reads `~/.config/subscribe_dump/projects.toml` (auto-created on first run with this project pre-filled). When you build a second Mode-B project later, add another `[[projects]]` block and the same command dumps the union across all of them — one row per `(project, email, list)`, with columns for confirmation date, total sends, and last-sent date.
+
+See `scripts/dump_subscribers.py --help` for filters (`--project`, `--list`, `--stats`).
+
+## Privacy summary
+
+| Party                   | Can see the subscriber list?                                                       |
+|-------------------------|-----------------------------------------------------------------------------------|
+| **You (via wrangler)**  | Yes — full table query, requires your Cloudflare login.                            |
+| **The worker runtime**  | Reads addresses from D1 at send time; never logs them to stdout.                   |
+| **Any HTTP caller**     | No. `/broadcast` returns only `{sent, skipped_dedup, failed}`. No `/list` endpoint.|
+| **Resend**              | Sees each recipient's address in delivery logs at send time.                       |
 
 ---
 

@@ -1,48 +1,66 @@
 # subscribe-proxy
 
-Cloudflare Worker that implements **double-opt-in subscribe** for a static site backed by [Resend](https://resend.com). Also handles:
+Cloudflare Worker that implements **double-opt-in subscribe** for a static site backed by [Resend](https://resend.com). Handles:
 
 - Rate limiting (one confirmation email per address per 24h)
 - Permanent per-address block list ("never email me again" link in the confirmation email)
-- Audit logging to Cloudflare D1 (every subscribe/confirm/block attempt with IP, country, user-agent)
+- Audit logging to Cloudflare D1 (every event with IP, country, user-agent)
 - Multi-list routing (`list=en`, `list=fa`, etc.)
 - Origin-locked POST endpoint
+- **Two deployment modes** (pick one):
+  - **Resend audiences** — confirmed subscribers go into a Resend audience you manage (default, simplest, capped at your Resend plan's audience count).
+  - **Self-hosted D1** — confirmed subscribers go into this worker's D1 database, readable only by you, no audience cap. Adds `/broadcast` (send to all) and `/unsubscribe` (RFC 8058 one-click) endpoints, and per-day send dedup.
 
 See the top-level project README for the big picture. This directory is the Cloudflare-side piece.
 
-## Flow
+## Endpoints
 
-1. **POST /** — subscriber submits `email`. If they're on the permanent block list, returns success silently. Otherwise generates a token, stores it in KV with a 24h TTL, rate-limits the address, sends a confirmation email via Resend transactional API, redirects to `CONFIRMATION_SENT_URL`.
-2. **GET /confirm?token=...** — subscriber clicks the confirmation link. Worker adds the email to the Resend audience and redirects to `SUCCESS_URL`.
-3. **GET /block?token=...** — recipient clicks "never email me again". Worker writes a 10-year block marker to KV and redirects to `BLOCKED_URL`.
+| Route                   | Method     | Mode        | Purpose                                                    |
+|-------------------------|------------|-------------|------------------------------------------------------------|
+| `/`                     | POST       | both        | Subscribe form POST; sends confirmation email              |
+| `/confirm?token=…`      | GET        | both        | Confirmation click; writes to Resend and/or D1             |
+| `/block?token=…`        | GET        | both        | "Never email me" link in the confirmation email            |
+| `/unsubscribe?token=…`  | GET / POST | d1 only     | One-click unsub from broadcast emails (RFC 8058)           |
+| `/broadcast`            | POST       | d1 only     | Send a list email to all confirmed subscribers (auth-gated)|
 
 ## Deploy (one-time setup)
 
-```
+```bash
 npm install
 npx wrangler login
 cp wrangler.example.toml wrangler.toml
 ```
 
-Edit `wrangler.toml`: set `SITE_NAME`, `FROM_ADDR`, `ALLOWED_ORIGINS`, and the four URLs to your site's pages. Then:
+Edit `wrangler.toml`: set `SITE_NAME`, `FROM_ADDR`, `ALLOWED_ORIGINS`, and the redirect URLs.
 
-```
+**If you want Mode B (self-hosted D1)**, also uncomment `SUBSCRIBERS_TABLE = "true"` and set `UNSUBSCRIBED_URL` in `[vars]`.
+
+Then:
+
+```bash
 # 1. KV namespace (tokens + rate-limit + block list)
 npx wrangler kv namespace create SUBSCRIBE_KV
 # paste the printed id into wrangler.toml [[kv_namespaces]]
 
-# 2. D1 database (audit log)
+# 2. D1 database (audit log + optionally subscribers/sends for Mode B)
 npx wrangler d1 create subscribe-audit
 # paste the printed database_id into wrangler.toml [[d1_databases]]
 
-# 3. Apply the audit schema
+# 3. Apply the schema (idempotent — safe to re-run anytime you pull updates)
 npx wrangler d1 execute subscribe-audit --remote --file=./schema.sql
 
-# 4. Secrets
+# 4. Secrets — shared
 npx wrangler secret put RESEND_API_KEY
+
+# 4a. Mode A (Resend audiences) only:
 npx wrangler secret put AUDIENCE_ID
 # Optional per-language lists:
 # npx wrangler secret put AUDIENCE_ID_FA
+
+# 4b. Mode B (D1) only — any long random string; you'll also set it in your
+# broadcast pipeline's env so it can authenticate to POST /broadcast:
+openssl rand -hex 32 | xargs -I{} npx wrangler secret put BROADCAST_AUTH_KEY <<<"{}"
+# Or interactively: npx wrangler secret put BROADCAST_AUTH_KEY
 
 # 5. Deploy
 npx wrangler deploy
@@ -54,13 +72,13 @@ Or use the one-shot interactive script from the repo root: `scripts/setup-cloudf
 
 ## Querying the audit log
 
-```
+```bash
 npx wrangler d1 execute subscribe-audit --remote \
   --command="SELECT ts, event, outcome, email, ip, country FROM subscribe_logs ORDER BY id DESC LIMIT 20"
 ```
 
 Bot hunting:
-```
+```bash
 npx wrangler d1 execute subscribe-audit --remote \
   --command="SELECT ip, country, count(*) AS n FROM subscribe_logs WHERE ts > datetime('now','-24 hours') GROUP BY ip, country ORDER BY n DESC"
 ```
@@ -69,11 +87,38 @@ Or use the CLI from the repo root: `newsletter logs tail`.
 
 ## Outcomes
 
-| event | outcome |
-|---|---|
-| `subscribe_attempt` | `bad_origin`, `invalid_email`, `list_not_configured`, `rate_limited`, `blocked`, `send_failed`, `pending` |
-| `confirm_attempt` | `bad_token`, `expired_token`, `resend_error`, `confirmed` |
-| `block_attempt` | `bad_token`, `expired_token`, `blocked` |
+| event                 | outcome                                                                           |
+|-----------------------|-----------------------------------------------------------------------------------|
+| `subscribe_attempt`   | `bad_origin`, `invalid_email`, `list_not_configured`, `rate_limited`, `blocked`, `send_failed`, `pending` |
+| `confirm_attempt`     | `bad_token`, `expired_token`, `resend_error`, `db_error`, `confirmed`             |
+| `block_attempt`       | `bad_token`, `expired_token`, `blocked`                                           |
+| `unsubscribe_attempt` | `bad_token`, `not_found`, `unsubscribed` (d1 mode only)                           |
+| `broadcast_attempt`   | `bad_auth`, `bad_body`, `bad_list`, `missing_content`, `nothing_to_send`, `sent_chunk`, `resend_error`, `fetch_error` (d1 mode only) |
+
+## Mode B: /broadcast payload
+
+Send an email to every confirmed subscriber of one list:
+
+```bash
+curl -X POST "$SUBSCRIBE_PROXY_URL/broadcast" \
+  -H "Authorization: Bearer $BROADCAST_AUTH_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "list":    "main",
+    "subject": "Big announcement",
+    "html":    "<p>Hello — big announcement today. <a href=\"{{UNSUB_URL}}\">Unsubscribe</a></p>",
+    "text":    "Hello — big announcement today.\nUnsubscribe: {{UNSUB_URL}}"
+  }'
+```
+
+Response:
+```json
+{ "sent": 42, "skipped_dedup": 0, "failed": 0 }
+```
+
+`{{UNSUB_URL}}` is substituted by the worker with each recipient's unique unsubscribe URL. Each outgoing envelope also carries `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click` headers so Gmail, Outlook, and Apple Mail show the native unsubscribe button directly in the inbox.
+
+The worker writes a row to `sends` for each recipient *before* sending. The UNIQUE constraint on `(email, list, date_sent)` means running this curl twice in the same UTC day delivers only once — the second call returns `{sent: 0, skipped_dedup: 42, failed: 0}`.
 
 ## Adding a language
 
