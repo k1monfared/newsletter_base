@@ -5,70 +5,49 @@
  *
  *   (1) "resend" mode — the default. Confirmed subscribers are added to a
  *       Resend audience (AUDIENCE_ID). Resend handles unsubscribes natively
- *       via broadcast headers. Simplest path, capped at whatever audience
- *       count your Resend plan allows.
+ *       via broadcast headers.
  *
  *   (2) "d1" mode — confirmed subscribers live in your Cloudflare D1
  *       database (new `subscribers` table, schema.sql). No Resend audiences
  *       used; the list is fully private to your CF account. Additional
- *       endpoints: POST /broadcast (auth-gated, sends to the list with
- *       per-day dedup), GET/POST /unsubscribe (RFC 8058 one-click unsub).
+ *       endpoints:
+ *         POST /broadcast        auth-gated send to the list, per-day dedup
+ *         GET/POST /unsubscribe  RFC 8058 one-click unsub from one list
+ *         GET/POST /preferences  full preference center across the user's
+ *                                subscriptions
  *
- * Modes are chosen per-list:
- *   - If AUDIENCE_ID (or AUDIENCE_ID_<LIST>) is configured, confirmations
- *     go to that Resend audience. "resend" mode.
- *   - If SUBSCRIBERS_TABLE = "true" is configured, confirmations *also* go
- *     into D1 subscribers. Set SUBSCRIBERS_TABLE=true without any
- *     AUDIENCE_ID to get pure "d1" mode; set both for dual-write during
- *     a migration.
+ * Multi-list: the subscribe form can check multiple lists in one submission
+ * (e.g. <input type="checkbox" name="lists" value="en"> and ...value="fa").
+ * Worker sends ONE confirmation email covering all of them. On confirm:
+ *   - Mode A: each list's Resend audience is populated.
+ *   - Mode B: one subscribers row per list, each with its own unsub_token.
  *
- * Flow:
- *   POST /                         subscriber submits email
- *     -> Worker generates a token, stores (token -> {email, list, audience})
- *        in KV with a 24h TTL, rate-limits the address, sends a confirmation
- *        email via Resend, redirects to CONFIRMATION_SENT_URL.
+ * Legacy `list=foo` form field still works (equivalent to lists=foo).
  *
- *   GET /confirm?token=...         subscriber clicks confirmation link
- *     -> Worker adds the email to Resend audience AND/OR inserts into D1
- *        `subscribers`, depending on what's configured. Redirects to SUCCESS_URL.
- *
- *   GET /block?token=...           confirmation-email "never email me" link
- *     -> Permanent block:<email> KV entry so future signups are dropped.
- *
- *   GET/POST /unsubscribe?token=...  (d1 mode) one-click unsub from broadcast
- *     -> Deletes subscriber row, writes permanent block. POST is for RFC 8058.
- *
- *   POST /broadcast                (d1 mode) fan-out to all confirmed subscribers
- *     -> Auth: `Authorization: Bearer ${BROADCAST_AUTH_KEY}`.
- *     -> Body: {list, subject, html, text}. `{{UNSUB_URL}}` placeholder is
- *        substituted per recipient with a unique unsubscribe URL. Per-day
- *        dedup via the `sends` table. Sends in chunks of 100 via Resend's
- *        /emails/batch. Returns aggregate counts only — never subscriber data.
- *
- * Required env vars (via `wrangler secret put` unless otherwise noted):
- *   RESEND_API_KEY                 required, transactional sends
- *   FROM_ADDR                      required (vars), e.g. "Daily <d@x.com>"
- *   SITE_NAME                      required (vars), used in confirmation email
- *   ALLOWED_ORIGINS                required (vars), comma-separated
- *   CONFIRMATION_SENT_URL          required (vars)
- *   SUCCESS_URL                    required (vars); per-list SUCCESS_URL_<LIST> ok
+ * Env (via wrangler secret put unless otherwise noted):
+ *   RESEND_API_KEY                 required
+ *   FROM_ADDR                      required (vars)
+ *   SITE_NAME                      required (vars)
+ *   ALLOWED_ORIGINS                required (vars), comma-separated origins
+ *   CONFIRMATION_SENT_URL          required (vars); per-list *_URL_<LIST> ok
+ *   SUCCESS_URL                    required (vars)
  *   BLOCKED_URL                    required (vars)
  *   ERROR_URL                      optional (vars)
  *   UNSUBSCRIBED_URL               required for d1 mode (vars)
  *
- * One of these two must be set for each list:
- *   AUDIENCE_ID                    Resend audience UUID (enables "resend" mode)
- *   AUDIENCE_ID_<LIST>             per-list override
- *   SUBSCRIBERS_TABLE = "true"     (vars) enables "d1" mode for every list
+ *   Mode A (Resend audiences):
+ *     AUDIENCE_ID                  default audience UUID
+ *     AUDIENCE_ID_<LIST>           optional per-list override (e.g. AUDIENCE_ID_FA)
  *
- * D1 mode only:
- *   BROADCAST_AUTH_KEY             required, bearer token for POST /broadcast
+ *   Mode B (self-hosted D1 list):
+ *     SUBSCRIBERS_TABLE = "true"   (vars)
+ *     BROADCAST_AUTH_KEY           required; bearer token for /broadcast
  *
- * KV binding (wrangler.toml):
- *   SUBSCRIBE_KV                   pending tokens, rate-limits, blocks
+ *   Optional human-readable labels for the preferences center (Mode B):
+ *     LIST_LABEL_<LIST>            e.g. LIST_LABEL_FA = "Farsi"
  *
- * D1 binding (wrangler.toml):
- *   AUDIT_DB                       subscribe_logs, subscribers, sends
+ * KV binding: SUBSCRIBE_KV.
+ * D1 binding: AUDIT_DB (subscribe_logs + subscribers + sends per schema.sql).
  */
 
 export interface Env {
@@ -81,13 +60,10 @@ export interface Env {
   BLOCKED_URL: string;
   ERROR_URL?: string;
 
-  // Optional, enables Resend-audience mode:
   AUDIENCE_ID?: string;
-
-  // Optional, enables D1 mode:
-  SUBSCRIBERS_TABLE?: string;   // "true" to enable
-  BROADCAST_AUTH_KEY?: string;  // required if SUBSCRIBERS_TABLE=true and you want /broadcast
-  UNSUBSCRIBED_URL?: string;    // required if SUBSCRIBERS_TABLE=true
+  SUBSCRIBERS_TABLE?: string;
+  BROADCAST_AUTH_KEY?: string;
+  UNSUBSCRIBED_URL?: string;
 
   SUBSCRIBE_KV: KVNamespace;
   AUDIT_DB: D1Database;
@@ -97,23 +73,24 @@ export interface Env {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TOKEN_RE = /^[a-f0-9]{64}$/;
-const TOKEN_TTL_SECONDS = 60 * 60 * 24;        // 24h
-const RATE_LIMIT_TTL_SECONDS = 60 * 60 * 24;   // 24h
-const BLOCK_TTL_SECONDS = 10 * 365 * 24 * 60 * 60;  // ~10y, effectively permanent
-const RESEND_BATCH_CHUNK = 100;                // Resend batch-endpoint limit
+const LIST_RE = /^[a-z0-9_]{1,32}$/;
+const TOKEN_TTL_SECONDS = 60 * 60 * 24;
+const RATE_LIMIT_TTL_SECONDS = 60 * 60 * 24;
+const BLOCK_TTL_SECONDS = 10 * 365 * 24 * 60 * 60;
+const RESEND_BATCH_CHUNK = 100;
 
 /**
  * Email copy per language. Placeholders: {email}, {confirm_url}, {block_url},
- * {site_name}. Add more languages by adding keys. Worker picks by `list`
- * form field (e.g. list=fa -> TEMPLATES.fa). Unknown/missing lists fall
- * back to English.
+ * {site_name}, {list_labels}. Add more languages by adding keys. Worker
+ * picks the template for the FIRST list in the subscribe form's selection
+ * (same language across the whole email).
  */
 const TEMPLATES: Record<string, { subject: string; html: string; text: string }> = {
   en: {
     subject: "Confirm your subscription to {site_name}",
     html:
       `<p>Someone (hopefully you) used the subscribe form on <strong>{site_name}</strong> ` +
-      `to sign up <strong>{email}</strong>.</p>` +
+      `to sign up <strong>{email}</strong> for {list_labels}.</p>` +
       `<p><a href="{confirm_url}" style="display:inline-block;padding:10px 16px;` +
       `background:#0b5394;color:#ffffff;text-decoration:none;border-radius:6px;">` +
       `Confirm subscription</a></p>` +
@@ -125,7 +102,8 @@ const TEMPLATES: Record<string, { subject: string; html: string; text: string }>
       `<a href="{block_url}">Block this address permanently</a> and we will never ` +
       `contact you again, even if someone tries to subscribe you later.</p>`,
     text:
-      `Someone (hopefully you) used the subscribe form on {site_name} to sign up {email}.\n\n` +
+      `Someone (hopefully you) used the subscribe form on {site_name} to sign up ` +
+      `{email} for {list_labels}.\n\n` +
       `Confirm your subscription:\n{confirm_url}\n\n` +
       `The confirm link is valid for 24 hours. If you don't click it, nothing happens.\n\n` +
       `Did not request this? Block this address permanently, and we will never\n` +
@@ -136,7 +114,7 @@ const TEMPLATES: Record<string, { subject: string; html: string; text: string }>
     html:
       `<div dir="rtl">` +
       `<p>شخصی (امیدواریم خودتان) از فرم اشتراک در <strong>{site_name}</strong> ` +
-      `برای ثبت <strong>{email}</strong> استفاده کرده است.</p>` +
+      `برای ثبت <strong>{email}</strong> در {list_labels} استفاده کرده است.</p>` +
       `<p><a href="{confirm_url}" style="display:inline-block;padding:10px 16px;` +
       `background:#0b5394;color:#ffffff;text-decoration:none;border-radius:6px;">` +
       `تأیید اشتراک</a></p>` +
@@ -149,7 +127,7 @@ const TEMPLATES: Record<string, { subject: string; html: string; text: string }>
       `با شما تماس گرفته نشود، حتی اگر شخص دیگری بعداً تلاش به ثبت‌نام شما کند.</p>` +
       `</div>`,
     text:
-      `شخصی (امیدواریم خودتان) از فرم اشتراک در {site_name} برای ثبت {email} استفاده کرده است.\n\n` +
+      `شخصی (امیدواریم خودتان) از فرم اشتراک در {site_name} برای ثبت {email} در {list_labels} استفاده کرده است.\n\n` +
       `تأیید اشتراک:\n{confirm_url}\n\n` +
       `لینک تأیید تا ۲۴ ساعت معتبر است.\n\n` +
       `شما این درخواست را نکرده‌اید؟ این آدرس را برای همیشه مسدود کنید\n` +
@@ -177,28 +155,49 @@ function originAllowed(req: Request, env: Env): boolean {
   return false;
 }
 
-async function parseSubscribeBody(req: Request): Promise<{ email: string; list: string } | null> {
+function cleanList(raw: string): string | null {
+  const c = raw.trim().replace(/[^A-Za-z0-9_]/g, "").slice(0, 32).toLowerCase();
+  return LIST_RE.test(c) ? c : null;
+}
+
+function normalizeLists(raw: string[]): string[] {
+  const out: string[] = [];
+  for (const r of raw) {
+    const c = cleanList(r);
+    if (c && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+
+async function parseSubscribeBody(req: Request): Promise<{ email: string; lists: string[] } | null> {
   const ct = (req.headers.get("content-type") || "").toLowerCase();
   let email = "";
-  let list = "";
+  let raw: string[] = [];
   if (ct.includes("application/json")) {
     try {
       const body = (await req.json()) as Record<string, unknown>;
       email = String(body.email ?? "").trim();
-      list = String(body.list ?? "").trim();
+      if (Array.isArray(body.lists)) raw = body.lists.map(String);
+      else if (typeof body.lists === "string") raw = (body.lists as string).split(",");
+      else if (typeof body.list === "string") raw = (body.list as string).split(",");
     } catch {
       return null;
     }
   } else {
     const form = await req.formData();
     email = String(form.get("email") ?? "").trim();
-    list = String(form.get("list") ?? "").trim();
+    const multi = [...form.getAll("lists").map(String), ...form.getAll("list").map(String)];
+    raw = [];
+    for (const v of multi) for (const part of v.split(",")) raw.push(part);
   }
   if (!EMAIL_RE.test(email)) return null;
-  return {
-    email: email.toLowerCase(),
-    list: list.replace(/[^A-Za-z0-9_]/g, "").slice(0, 32).toLowerCase(),
-  };
+  const lists = normalizeLists(raw);
+  if (lists.length === 0) {
+    // Accept empty list as a default single-list subscribe (use empty string,
+    // which resolves to AUDIENCE_ID fallback in Mode A).
+    lists.push("");
+  }
+  return { email: email.toLowerCase(), lists };
 }
 
 function resolveAudience(env: Env, list: string): string | null {
@@ -249,19 +248,43 @@ function d1ModeEnabled(env: Env): boolean {
   return (env.SUBSCRIBERS_TABLE || "").toLowerCase() === "true";
 }
 
+function labelFor(env: Env, list: string): string {
+  if (!list) return env.SITE_NAME || "updates";
+  const envLabel = env[`LIST_LABEL_${list.toUpperCase()}`];
+  if (typeof envLabel === "string" && envLabel) return envLabel;
+  return list;
+}
+
+function formatListLabels(env: Env, lists: string[]): string {
+  const labels = lists.map((l) => labelFor(env, l));
+  if (labels.length <= 1) return labels[0] || (env.SITE_NAME || "updates");
+  if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
+  return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 async function sendConfirmationEmail(
   env: Env,
   to: string,
   confirmUrl: string,
   blockUrl: string,
-  list: string,
+  lists: string[],
 ): Promise<boolean> {
-  const tpl = templateFor(list);
+  const tpl = templateFor(lists[0] || "");
   const vars = {
     email: to,
     confirm_url: confirmUrl,
     block_url: blockUrl,
     site_name: env.SITE_NAME,
+    list_labels: formatListLabels(env, lists),
   };
   const payload = {
     from: env.FROM_ADDR,
@@ -330,7 +353,7 @@ function respondRedirect(req: Request, url: string, message: string, ok: boolean
 }
 
 // ---------------------------------------------------------------------------
-// POST /  — subscribe
+// POST /  — subscribe (one or many lists in a single submission)
 // ---------------------------------------------------------------------------
 async function handleSubscribe(req: Request, env: Env): Promise<Response> {
   if (!originAllowed(req, env)) {
@@ -346,16 +369,29 @@ async function handleSubscribe(req: Request, env: Env): Promise<Response> {
     return respondRedirect(req, errorUrl, "Invalid email", false);
   }
 
-  const list = parsed.list;
-  const confirmationSentUrl = resolveUrl(env, "CONFIRMATION_SENT_URL", list);
-  const errorUrl = resolveUrl(env, "ERROR_URL", list) || `${confirmationSentUrl}?err=1`;
+  const primaryList = parsed.lists[0] || "";
+  const confirmationSentUrl = resolveUrl(env, "CONFIRMATION_SENT_URL", primaryList);
+  const errorUrl = resolveUrl(env, "ERROR_URL", primaryList) || `${confirmationSentUrl}?err=1`;
 
-  // Figure out where the confirmed subscriber will eventually be stored.
-  const audience = resolveAudience(env, list);
+  // Figure out where confirmed subscribers will go.
   const useD1 = d1ModeEnabled(env);
-  if (!audience && !useD1) {
+  // Per-list audience resolution for Mode A: every list must map to some audience.
+  const audiences: Record<string, string> = {};
+  if (!useD1) {
+    for (const l of parsed.lists) {
+      const a = resolveAudience(env, l);
+      if (!a) {
+        await logEvent(env, req, "subscribe_attempt", "list_not_configured", {
+          email: parsed.email, list: l,
+        });
+        return respondRedirect(req, errorUrl, "List not configured", false);
+      }
+      audiences[l] = a;
+    }
+  }
+  if (!useD1 && Object.keys(audiences).length === 0) {
     await logEvent(env, req, "subscribe_attempt", "list_not_configured", {
-      email: parsed.email, list,
+      email: parsed.email, list: parsed.lists.join(","),
     });
     return respondRedirect(req, errorUrl, "List not configured", false);
   }
@@ -363,7 +399,7 @@ async function handleSubscribe(req: Request, env: Env): Promise<Response> {
   const blockKey = `block:${parsed.email}`;
   if (await env.SUBSCRIBE_KV.get(blockKey)) {
     await logEvent(env, req, "subscribe_attempt", "blocked", {
-      email: parsed.email, list,
+      email: parsed.email, list: parsed.lists.join(","),
     });
     return respondRedirect(req, confirmationSentUrl, "Already pending", true);
   }
@@ -371,7 +407,7 @@ async function handleSubscribe(req: Request, env: Env): Promise<Response> {
   const rateKey = `rl:${parsed.email}`;
   if (await env.SUBSCRIBE_KV.get(rateKey)) {
     await logEvent(env, req, "subscribe_attempt", "rate_limited", {
-      email: parsed.email, list,
+      email: parsed.email, list: parsed.lists.join(","),
     });
     return respondRedirect(req, confirmationSentUrl, "Already pending", true);
   }
@@ -380,9 +416,9 @@ async function handleSubscribe(req: Request, env: Env): Promise<Response> {
   const tokenPrefix = token.slice(0, 8);
   const record = JSON.stringify({
     email: parsed.email,
-    audience: audience || null,
+    lists: parsed.lists,
+    audiences,
     use_d1: useD1,
-    list: parsed.list || "en",
     created_at: Date.now(),
   });
   await env.SUBSCRIBE_KV.put(`token:${token}`, record, { expirationTtl: TOKEN_TTL_SECONDS });
@@ -392,16 +428,16 @@ async function handleSubscribe(req: Request, env: Env): Promise<Response> {
   const confirmUrl = `${workerUrl.origin}/confirm?token=${token}`;
   const blockUrl = `${workerUrl.origin}/block?token=${token}`;
 
-  const sent = await sendConfirmationEmail(env, parsed.email, confirmUrl, blockUrl, parsed.list || "en");
+  const sent = await sendConfirmationEmail(env, parsed.email, confirmUrl, blockUrl, parsed.lists);
   if (!sent) {
     await logEvent(env, req, "subscribe_attempt", "send_failed", {
-      email: parsed.email, list, tokenPrefix,
+      email: parsed.email, list: parsed.lists.join(","), tokenPrefix,
     });
     return respondRedirect(req, errorUrl, "Send failed", false);
   }
 
   await logEvent(env, req, "subscribe_attempt", "pending", {
-    email: parsed.email, list, tokenPrefix,
+    email: parsed.email, list: parsed.lists.join(","), tokenPrefix,
   });
   return respondRedirect(req, confirmationSentUrl, "Confirmation sent", true);
 }
@@ -429,7 +465,12 @@ async function handleConfirm(req: Request, env: Env): Promise<Response> {
       303,
     );
   }
-  let record: { email: string; audience?: string | null; use_d1?: boolean; list?: string };
+  let record: {
+    email: string;
+    lists?: string[]; list?: string;
+    audiences?: Record<string, string>; audience?: string;
+    use_d1?: boolean;
+  };
   try {
     record = JSON.parse(raw);
   } catch {
@@ -441,33 +482,50 @@ async function handleConfirm(req: Request, env: Env): Promise<Response> {
     );
   }
 
-  const list = record.list || "";
-  const successUrl = resolveUrl(env, "SUCCESS_URL", list);
-  const errorUrl = resolveUrl(env, "ERROR_URL", list) || `${successUrl}?err=1`;
+  const lists: string[] = record.lists || (record.list ? [record.list] : [""]);
+  const primaryList = lists[0] || "";
+  const successUrl = resolveUrl(env, "SUCCESS_URL", primaryList);
+  const errorUrl = resolveUrl(env, "ERROR_URL", primaryList) || `${successUrl}?err=1`;
 
-  // Branch 1: write to Resend audience if one was resolved at subscribe time.
-  if (record.audience) {
+  // Mode A: add to each list's Resend audience.
+  if (record.audiences) {
+    for (const list of lists) {
+      const audienceId = record.audiences[list];
+      if (!audienceId) continue;
+      const resp = await addToResendAudience(record.email, audienceId, env.RESEND_API_KEY);
+      if (!((resp.status >= 200 && resp.status < 300) || resp.status === 422)) {
+        await logEvent(env, req, "confirm_attempt", "resend_error", {
+          email: record.email, list, tokenPrefix,
+        });
+        return Response.redirect(errorUrl, 303);
+      }
+    }
+  } else if (record.audience) {
+    // Legacy single-audience record.
     const resp = await addToResendAudience(record.email, record.audience, env.RESEND_API_KEY);
     if (!((resp.status >= 200 && resp.status < 300) || resp.status === 422)) {
       await logEvent(env, req, "confirm_attempt", "resend_error", {
-        email: record.email, list, tokenPrefix,
+        email: record.email, list: primaryList, tokenPrefix,
       });
       return Response.redirect(errorUrl, 303);
     }
   }
 
-  // Branch 2: write to D1 subscribers if that mode was enabled.
+  // Mode B: insert one subscribers row per list.
   if (record.use_d1) {
-    const unsubToken = generateToken();
     try {
-      await env.AUDIT_DB.prepare(
-        `INSERT OR IGNORE INTO subscribers (email, list, confirmed_at, unsub_token)
-         VALUES (?, ?, ?, ?)`,
-      ).bind(record.email, list || "en", new Date().toISOString(), unsubToken).run();
+      const nowIso = new Date().toISOString();
+      for (const list of lists) {
+        const unsubToken = generateToken();
+        await env.AUDIT_DB.prepare(
+          `INSERT OR IGNORE INTO subscribers (email, list, confirmed_at, unsub_token)
+           VALUES (?, ?, ?, ?)`,
+        ).bind(record.email, list || "default", nowIso, unsubToken).run();
+      }
     } catch (e) {
       console.error("confirm d1 insert failed:", e);
       await logEvent(env, req, "confirm_attempt", "db_error", {
-        email: record.email, list, tokenPrefix,
+        email: record.email, list: lists.join(","), tokenPrefix,
       });
       return Response.redirect(errorUrl, 303);
     }
@@ -477,7 +535,7 @@ async function handleConfirm(req: Request, env: Env): Promise<Response> {
   await env.SUBSCRIBE_KV.delete(`rl:${record.email}`);
 
   await logEvent(env, req, "confirm_attempt", "confirmed", {
-    email: record.email, list, tokenPrefix,
+    email: record.email, list: lists.join(","), tokenPrefix,
   });
   return Response.redirect(successUrl, 303);
 }
@@ -502,7 +560,7 @@ async function handleBlock(req: Request, env: Env): Promise<Response> {
     await logEvent(env, req, "block_attempt", "expired_token", { tokenPrefix });
     return Response.redirect(resolveUrl(env, "BLOCKED_URL", ""), 303);
   }
-  let record: { email: string; list?: string };
+  let record: { email: string; lists?: string[]; list?: string };
   try {
     record = JSON.parse(raw);
   } catch {
@@ -514,31 +572,26 @@ async function handleBlock(req: Request, env: Env): Promise<Response> {
     );
   }
 
-  const list = record.list || "";
   await env.SUBSCRIBE_KV.put(`block:${record.email}`, "1", { expirationTtl: BLOCK_TTL_SECONDS });
   await env.SUBSCRIBE_KV.delete(tokenKey);
   await env.SUBSCRIBE_KV.delete(`rl:${record.email}`);
-  // If the address is in D1 (possible if they re-signed up and we already had
-  // them), clean it out too. Safe no-op if they were only in a Resend audience.
   if (d1ModeEnabled(env)) {
     await env.AUDIT_DB.prepare(`DELETE FROM subscribers WHERE email = ?`)
       .bind(record.email).run();
   }
 
+  const listStr = (record.lists || (record.list ? [record.list] : [])).join(",");
   await logEvent(env, req, "block_attempt", "blocked", {
-    email: record.email, list, tokenPrefix,
+    email: record.email, list: listStr, tokenPrefix,
   });
-  return Response.redirect(resolveUrl(env, "BLOCKED_URL", list), 303);
+  return Response.redirect(resolveUrl(env, "BLOCKED_URL", ""), 303);
 }
 
 // ---------------------------------------------------------------------------
 // GET/POST /unsubscribe?token=…   (d1 mode only)
 // ---------------------------------------------------------------------------
 async function handleUnsubscribe(req: Request, env: Env): Promise<Response> {
-  if (!d1ModeEnabled(env)) {
-    // Not applicable in pure Resend mode — Resend handles unsubscribes itself.
-    return new Response("Not Found", { status: 404 });
-  }
+  if (!d1ModeEnabled(env)) return new Response("Not Found", { status: 404 });
   const url = new URL(req.url);
   const token = url.searchParams.get("token") || "";
   const tokenPrefix = token.slice(0, 8) || null;
@@ -550,7 +603,7 @@ async function handleUnsubscribe(req: Request, env: Env): Promise<Response> {
 
   if (!TOKEN_RE.test(token)) {
     await logEvent(env, req, "unsubscribe_attempt", "bad_token", { tokenPrefix });
-    return okResponse();  // RFC 8058: POST must succeed to avoid retry
+    return okResponse();
   }
   const row = await env.AUDIT_DB.prepare(
     `SELECT email, list FROM subscribers WHERE unsub_token = ? LIMIT 1`,
@@ -559,16 +612,12 @@ async function handleUnsubscribe(req: Request, env: Env): Promise<Response> {
     await logEvent(env, req, "unsubscribe_attempt", "not_found", { tokenPrefix });
     return okResponse();
   }
-
   try {
     await env.AUDIT_DB.prepare(`DELETE FROM subscribers WHERE unsub_token = ?`)
       .bind(token).run();
-    await env.SUBSCRIBE_KV.put(`block:${row.email}`, "1",
-      { expirationTtl: BLOCK_TTL_SECONDS });
   } catch (e) {
     console.error("unsubscribe failed:", e);
   }
-
   await logEvent(env, req, "unsubscribe_attempt", "unsubscribed", {
     email: row.email, list: row.list, tokenPrefix,
   });
@@ -576,7 +625,173 @@ async function handleUnsubscribe(req: Request, env: Env): Promise<Response> {
 }
 
 // ---------------------------------------------------------------------------
-// POST /broadcast   (d1 mode only, auth-gated)
+// GET/POST /preferences?token=…   (d1 mode only)
+// ---------------------------------------------------------------------------
+function preferencesPage(env: Env, token: string, email: string, currentLists: string[], savedNote: string | null): string {
+  const tokenEsc = escapeHtml(token);
+  const emailEsc = escapeHtml(email);
+  // All lists this worker could possibly show = the ones the email is
+  // currently on. We intentionally don't surface lists they aren't on —
+  // adding a new subscription must go through double-opt-in from the
+  // subscribe form.
+  const checkboxRows = currentLists.map((list) => {
+    const label = labelFor(env, list);
+    return `<label class="row">
+      <input type="checkbox" name="keep" value="${escapeHtml(list)}" checked>
+      <span>${escapeHtml(label)}</span>
+    </label>`;
+  }).join("\n");
+
+  const savedBanner = savedNote
+    ? `<p class="saved">${escapeHtml(savedNote)}</p>`
+    : "";
+
+  const currentNote = currentLists.length === 0
+    ? `<p class="muted">You currently have no active subscriptions.</p>`
+    : `<p class="muted">Uncheck any list you want to stop receiving emails for, then click Save.</p>`;
+
+  const siteHome = env.SUCCESS_URL
+    ? new URL(env.SUCCESS_URL).origin
+    : "";
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Email preferences · ${escapeHtml(env.SITE_NAME || "")}</title>
+  <style>
+    :root { color-scheme: dark light; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #1a1a2e; color: #e0e0e0;
+      margin: 0; padding: 40px 20px; min-height: 100vh;
+    }
+    .box {
+      background: #16213e; border: 1px solid #30363d; border-radius: 12px;
+      padding: 32px; max-width: 560px; margin: 24px auto;
+      box-shadow: 0 1px 4px rgba(0,0,0,.25);
+    }
+    h1 { margin: 0 0 6px; font-size: 1.4rem; }
+    .email { font-size: 13px; color: #8b949e; margin: 0 0 20px; }
+    .muted { font-size: 13px; color: #8b949e; line-height: 1.55; margin: 0 0 16px; }
+    .saved {
+      background: rgba(100,200,160,0.12); border: 1px solid rgba(100,200,160,0.35);
+      color: #7ee5b1; padding: 10px 14px; border-radius: 6px; font-size: 14px; margin: 0 0 16px;
+    }
+    .row {
+      display: flex; align-items: center; gap: 10px;
+      padding: 12px 14px; margin: 6px 0;
+      background: #1a1a2e; border: 1px solid #30363d; border-radius: 8px; cursor: pointer;
+    }
+    .row input { margin: 0; width: 18px; height: 18px; cursor: pointer; }
+    .row span { font-size: 15px; }
+    button {
+      display: inline-block; padding: 10px 20px; font-size: 14px; font-weight: 500;
+      background: #58a6ff; color: #0d1117; border: none; border-radius: 6px;
+      cursor: pointer; margin-top: 10px;
+    }
+    button:hover { opacity: .9; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>Email preferences</h1>
+    <p class="email">For: ${emailEsc}</p>
+    ${savedBanner}
+    ${currentNote}
+    <form method="POST" action="/preferences">
+      <input type="hidden" name="token" value="${tokenEsc}">
+      ${checkboxRows}
+      <button type="submit">Save changes</button>
+    </form>
+    ${siteHome ? `<p class="muted" style="margin-top: 20px;"><a href="${escapeHtml(siteHome)}">&larr; Back</a></p>` : ""}
+  </div>
+</body>
+</html>`;
+}
+
+async function lookupByToken(env: Env, token: string): Promise<{ email: string } | null> {
+  if (!TOKEN_RE.test(token)) return null;
+  return await env.AUDIT_DB.prepare(
+    `SELECT email FROM subscribers WHERE unsub_token = ? LIMIT 1`,
+  ).bind(token).first<{ email: string }>();
+}
+
+async function listsForEmail(env: Env, email: string): Promise<string[]> {
+  const rows = await env.AUDIT_DB.prepare(
+    `SELECT list FROM subscribers WHERE email = ?`,
+  ).bind(email).all<{ list: string }>();
+  return (rows.results || []).map((r) => r.list);
+}
+
+async function handleGetPreferences(req: Request, env: Env): Promise<Response> {
+  if (!d1ModeEnabled(env)) return new Response("Not Found", { status: 404 });
+  const url = new URL(req.url);
+  const token = url.searchParams.get("token") || "";
+  const tokenPrefix = token.slice(0, 8) || null;
+
+  const owner = await lookupByToken(env, token);
+  if (!owner) {
+    await logEvent(env, req, "preferences_attempt", "bad_or_expired_token", { tokenPrefix });
+    return Response.redirect(env.UNSUBSCRIBED_URL || env.SUCCESS_URL || "/", 303);
+  }
+  const lists = await listsForEmail(env, owner.email);
+  await logEvent(env, req, "preferences_attempt", "viewed", {
+    email: owner.email, tokenPrefix,
+  });
+  return new Response(preferencesPage(env, token, owner.email, lists, null), {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
+async function handlePostPreferences(req: Request, env: Env): Promise<Response> {
+  if (!d1ModeEnabled(env)) return new Response("Not Found", { status: 404 });
+  const form = await req.formData();
+  const token = String(form.get("token") || "");
+  const tokenPrefix = token.slice(0, 8) || null;
+  const keepRaw = form.getAll("keep").map(String);
+  const keep = normalizeLists(keepRaw);
+
+  const owner = await lookupByToken(env, token);
+  if (!owner) {
+    await logEvent(env, req, "preferences_attempt", "bad_or_expired_token", { tokenPrefix });
+    return Response.redirect(env.UNSUBSCRIBED_URL || env.SUCCESS_URL || "/", 303);
+  }
+
+  const current = await listsForEmail(env, owner.email);
+  const toRemove = current.filter((l) => !keep.includes(l));
+  for (const list of toRemove) {
+    await env.AUDIT_DB.prepare(
+      `DELETE FROM subscribers WHERE email = ? AND list = ?`,
+    ).bind(owner.email, list).run();
+  }
+  const remaining = await listsForEmail(env, owner.email);
+
+  await logEvent(env, req, "preferences_attempt", "saved", {
+    email: owner.email,
+    list: `kept=${keep.join(",")},removed=${toRemove.join(",")}`,
+    tokenPrefix,
+  });
+
+  if (remaining.length === 0) {
+    return Response.redirect(env.UNSUBSCRIBED_URL || env.SUCCESS_URL || "/", 303);
+  }
+
+  const savedNote = toRemove.length
+    ? `Saved. Removed: ${toRemove.map((l) => labelFor(env, l)).join(", ")}.`
+    : `Saved. No changes.`;
+  return new Response(preferencesPage(env, token, owner.email, remaining, savedNote), {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// POST /broadcast   (d1 mode only)
 // ---------------------------------------------------------------------------
 interface BroadcastRequest {
   list: string;
@@ -610,7 +825,7 @@ async function handleBroadcast(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  const list = (body.list || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 32).toLowerCase();
+  const list = cleanList(body.list || "");
   if (!list) {
     await logEvent(env, req, "broadcast_attempt", "bad_list");
     return new Response(JSON.stringify({ error: "bad_list" }), {
@@ -656,12 +871,17 @@ async function handleBroadcast(req: Request, env: Env): Promise<Response> {
     const chunk = accepted.slice(i, i + RESEND_BATCH_CHUNK);
     const envelopes = chunk.map((row) => {
       const unsubUrl = `${workerOrigin}/unsubscribe?token=${row.unsub_token}`;
+      const prefsUrl = `${workerOrigin}/preferences?token=${row.unsub_token}`;
       return {
         from: env.FROM_ADDR,
         to: [row.email],
         subject: body.subject,
-        html: body.html.replace(/{{UNSUB_URL}}/g, unsubUrl),
-        text: body.text.replace(/{{UNSUB_URL}}/g, unsubUrl),
+        html: body.html
+          .replace(/{{UNSUB_URL}}/g, unsubUrl)
+          .replace(/{{PREFS_URL}}/g, prefsUrl),
+        text: body.text
+          .replace(/{{UNSUB_URL}}/g, unsubUrl)
+          .replace(/{{PREFS_URL}}/g, prefsUrl),
         headers: {
           "List-Unsubscribe": `<${unsubUrl}>`,
           "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
@@ -714,22 +934,15 @@ async function handleBroadcast(req: Request, env: Env): Promise<Response> {
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
-    if (req.method === "POST" && url.pathname === "/") {
-      return handleSubscribe(req, env);
-    }
-    if (req.method === "GET" && url.pathname === "/confirm") {
-      return handleConfirm(req, env);
-    }
-    if (req.method === "GET" && url.pathname === "/block") {
-      return handleBlock(req, env);
-    }
-    if (url.pathname === "/unsubscribe"
-        && (req.method === "GET" || req.method === "POST")) {
+    if (req.method === "POST" && url.pathname === "/") return handleSubscribe(req, env);
+    if (req.method === "GET"  && url.pathname === "/confirm") return handleConfirm(req, env);
+    if (req.method === "GET"  && url.pathname === "/block") return handleBlock(req, env);
+    if (url.pathname === "/unsubscribe" && (req.method === "GET" || req.method === "POST")) {
       return handleUnsubscribe(req, env);
     }
-    if (req.method === "POST" && url.pathname === "/broadcast") {
-      return handleBroadcast(req, env);
-    }
+    if (req.method === "GET"  && url.pathname === "/preferences") return handleGetPreferences(req, env);
+    if (req.method === "POST" && url.pathname === "/preferences") return handlePostPreferences(req, env);
+    if (req.method === "POST" && url.pathname === "/broadcast") return handleBroadcast(req, env);
     return new Response("Not Found", { status: 404 });
   },
 };

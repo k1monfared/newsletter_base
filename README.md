@@ -291,7 +291,7 @@ Copy `docs-template/unsubscribed.md` into your site's `docs/` alongside the othe
 
 ## Sending a broadcast
 
-Mode B bypasses Resend audiences. Send by POSTing to the worker's `/broadcast` endpoint from any pipeline (GitHub Actions, a Python script, cron). The worker fans out via Resend transactional `/emails/batch` with a per-recipient unsubscribe URL, and returns aggregate counts.
+Mode B bypasses Resend audiences. Send by POSTing to the worker's `/broadcast` endpoint from any pipeline (GitHub Actions, a Python script, cron). The worker fans out via Resend transactional `/emails/batch` with per-recipient unsubscribe and preferences URLs, and returns aggregate counts.
 
 ```bash
 curl -X POST "https://subscribe-proxy.YOUR-SUBDOMAIN.workers.dev/broadcast" \
@@ -300,15 +300,41 @@ curl -X POST "https://subscribe-proxy.YOUR-SUBDOMAIN.workers.dev/broadcast" \
   -d '{
     "list":    "main",
     "subject": "Weekly update",
-    "html":    "<p>Hi, here is the update.<br><a href=\"{{UNSUB_URL}}\">Unsubscribe</a></p>",
-    "text":    "Hi, here is the update.\nUnsubscribe: {{UNSUB_URL}}"
+    "html":    "<p>Hi, here is the update.<br><a href=\"{{UNSUB_URL}}\">Unsubscribe from this list</a> &middot; <a href=\"{{PREFS_URL}}\">Manage preferences</a></p>",
+    "text":    "Hi, here is the update.\nUnsubscribe: {{UNSUB_URL}}\nManage preferences: {{PREFS_URL}}"
   }'
 # -> {"sent":42,"skipped_dedup":0,"failed":0}
 ```
 
 Running the same curl again the same UTC day returns `{"sent":0,"skipped_dedup":42,"failed":0}` — per-day dedup.
 
-`{{UNSUB_URL}}` in the `html` and `text` fields is replaced by the worker with `https://.../unsubscribe?token=<per-recipient>`. The envelope also carries `List-Unsubscribe` + `List-Unsubscribe-Post` headers so Gmail and Apple Mail show their native Unsubscribe button in the inbox.
+Two placeholders in the `html` and `text` fields are substituted per recipient:
+
+- `{{UNSUB_URL}}` → `https://.../unsubscribe?token=<token>`. Instant one-click unsub from this single list. Also attached as `List-Unsubscribe` and `List-Unsubscribe-Post` headers so Gmail / Apple Mail show their native button in the inbox.
+- `{{PREFS_URL}}` → `https://.../preferences?token=<token>`. Opens a worker-hosted HTML page where the subscriber can uncheck any lists they're on to stop receiving those, or re-save without changes. Useful for multi-list projects where someone wants to keep receiving one region's updates but not another's.
+
+## Multi-list subscribe
+
+If your project has more than one list (e.g. `en`/`fa`, or `ca`/`us`), a single submit can cover multiple lists:
+
+```html
+<form method="POST" action="https://subscribe-proxy.YOUR-SUBDOMAIN.workers.dev">
+  <label><input type="checkbox" name="lists" value="en" checked> English</label>
+  <label><input type="checkbox" name="lists" value="fa"> Farsi</label>
+  <input type="email" name="email" required>
+  <button>Subscribe</button>
+</form>
+```
+
+One confirmation email covers both lists; clicking confirm subscribes to all checked ones. On a per-page site (e.g. one region per page) you can pre-check the current region so it's a one-click subscribe while still letting the visitor opt into the other.
+
+To show friendly names in the confirmation email and preference center, set per-list label env vars in `wrangler.toml`:
+
+```toml
+[vars]
+LIST_LABEL_EN = "English edition"
+LIST_LABEL_FA = "نسخه فارسی"
+```
 
 ## Exporting subscribers to CSV
 

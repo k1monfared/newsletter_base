@@ -17,10 +17,11 @@ See the top-level project README for the big picture. This directory is the Clou
 
 | Route                   | Method     | Mode        | Purpose                                                    |
 |-------------------------|------------|-------------|------------------------------------------------------------|
-| `/`                     | POST       | both        | Subscribe form POST; sends confirmation email              |
-| `/confirm?token=…`      | GET        | both        | Confirmation click; writes to Resend and/or D1             |
+| `/`                     | POST       | both        | Subscribe form POST; sends confirmation email (one or many lists per submission) |
+| `/confirm?token=…`      | GET        | both        | Confirmation click; writes to Resend and/or D1 once per list  |
 | `/block?token=…`        | GET        | both        | "Never email me" link in the confirmation email            |
-| `/unsubscribe?token=…`  | GET / POST | d1 only     | One-click unsub from broadcast emails (RFC 8058)           |
+| `/unsubscribe?token=…`  | GET / POST | d1 only     | One-click unsub from a single list (RFC 8058)              |
+| `/preferences?token=…`  | GET / POST | d1 only     | Full preference center — check which lists to keep         |
 | `/broadcast`            | POST       | d1 only     | Send a list email to all confirmed subscribers (auth-gated)|
 
 ## Deploy (one-time setup)
@@ -94,6 +95,59 @@ Or use the CLI from the repo root: `newsletter logs tail`.
 | `block_attempt`       | `bad_token`, `expired_token`, `blocked`                                           |
 | `unsubscribe_attempt` | `bad_token`, `not_found`, `unsubscribed` (d1 mode only)                           |
 | `broadcast_attempt`   | `bad_auth`, `bad_body`, `bad_list`, `missing_content`, `nothing_to_send`, `sent_chunk`, `resend_error`, `fetch_error` (d1 mode only) |
+| `preferences_attempt` | `bad_or_expired_token`, `viewed`, `saved` (d1 mode only)                          |
+
+## Multi-list subscribe
+
+The subscribe form can request multiple lists in a single submission. Either:
+
+```html
+<!-- checkboxes -->
+<input type="checkbox" name="lists" value="en" checked>
+<input type="checkbox" name="lists" value="fa">
+```
+
+or a single comma-separated field:
+
+```html
+<input type="hidden" name="lists" value="en,fa">
+```
+
+The single-list legacy `<input name="list" value="en">` form still works. On the confirmation email side, the Worker:
+
+- Sends **one** email that mentions every selected list (via the `{list_labels}` placeholder in the template).
+- On `/confirm`, in Mode A, calls the Resend audiences API once per list (each list's `AUDIENCE_ID_<LIST>` must be configured).
+- On `/confirm`, in Mode B, inserts one `subscribers` row per list (each with its own `unsub_token`).
+
+### Labels for the preference center (Mode B)
+
+The preferences page shows each list the subscriber is on. By default it displays the raw list code. To make it human-readable, set per-list env vars:
+
+```toml
+[vars]
+LIST_LABEL_EN = "English edition"
+LIST_LABEL_FA = "نسخه فارسی"
+```
+
+These labels also appear in the confirmation email's `{list_labels}` slot.
+
+## Preferences center (Mode B)
+
+Every broadcast email includes a `{{PREFS_URL}}` placeholder alongside `{{UNSUB_URL}}`. The Worker substitutes a per-recipient URL at send time, pointing at `GET /preferences?token=<unsub_token>`.
+
+- **GET** renders an HTML page listing every list that email is currently subscribed to, each as a checked checkbox. Unchecking one and clicking **Save changes** POSTs back and deletes those `subscribers` rows.
+- If the subscriber unchecks everything, they're redirected to `UNSUBSCRIBED_URL`.
+- If they want to *add* a new list they're not on, they go back through the subscribe form and re-confirm (no silent opt-ins).
+
+Example email HTML template (snippet):
+
+```html
+<p>…main message…</p>
+<p style="font-size:12px;color:#666;">
+  <a href="{{UNSUB_URL}}">Unsubscribe from this list</a>
+  &middot; <a href="{{PREFS_URL}}">Manage preferences</a>
+</p>
+```
 
 ## Mode B: /broadcast payload
 
